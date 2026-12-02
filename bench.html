@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FDFD engine benchmark</title>
+<link rel="stylesheet" href="assets/games.css">
+<style>
+  :root { --c-js: #8fd8ff; --c-wasm: #ffb36b; --c-wasm32: #7ee0a0; --c-webgpu: #d9a6ff; --grid: rgba(231,236,244,0.10); }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f6f7fa; --bg2: #ffffff; --bg3: #eceff5; --ink: #151a24; --dim: #4d586b; --faint: #7a8396;
+      --hair: rgba(21,26,36,0.16); --hair2: rgba(21,26,36,0.06); --accent: #0b6fa8; --good: #1c8a4a; --warn: #b8610f; --bad: #c62f2f;
+      --c-js: #0b6fa8; --c-wasm: #c4650a; --c-wasm32: #1c8a4a; --c-webgpu: #7a3db8; --grid: rgba(21,26,36,0.10);
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f6f7fa; --bg2: #ffffff; --bg3: #eceff5; --ink: #151a24; --dim: #4d586b; --faint: #7a8396;
+    --hair: rgba(21,26,36,0.16); --hair2: rgba(21,26,36,0.06); --accent: #0b6fa8; --good: #1c8a4a; --warn: #b8610f; --bad: #c62f2f;
+    --c-js: #0b6fa8; --c-wasm: #c4650a; --c-wasm32: #1c8a4a; --c-webgpu: #7a3db8; --grid: rgba(21,26,36,0.10);
+  }
+  html, body { height: auto; }
+  body { overflow: auto; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 20px 16px 40px; display: flex; flex-direction: column; gap: 16px; }
+  h1 { font-family: var(--serif); font-weight: 500; font-size: 26px; line-height: 1.1; }
+  .sub { color: var(--dim); font-size: 11px; margin-top: 4px; }
+  .sub a { color: var(--accent); text-decoration: none; }
+  .ctl { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; align-items: end; }
+  .ctl label, .ctl .fl { display: flex; flex-direction: column; gap: 4px; color: var(--faint); font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase; }
+  .ctl input[type=text], .ctl input[type=number], .ctl select {
+    background: var(--bg3); border: 1px solid var(--hair); border-radius: 6px; padding: 6px 8px; color: var(--ink);
+    font: inherit; letter-spacing: 0; text-transform: none; width: 100%; min-width: 0;
+  }
+  .chk { display: flex; gap: 12px; flex-wrap: wrap; letter-spacing: 0; text-transform: none; color: var(--ink); }
+  .chk label { flex-direction: row; align-items: center; gap: 5px; font-size: 12px; letter-spacing: 0; text-transform: none; color: var(--ink); }
+  .chk label.off { color: var(--faint); }
+  .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .status { color: var(--dim); min-height: 1.5em; }
+  .status.warn { color: var(--warn); }
+  .prog { height: 3px; background: var(--hair); border-radius: 2px; overflow: hidden; }
+  .prog i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  .chart { background: var(--bg2); border: 1px solid var(--hair); border-radius: 8px; padding: 8px; }
+  .chart svg { width: 100%; height: auto; display: block; }
+  .chart text { fill: var(--dim); font-family: var(--mono); font-size: 11px; }
+  .chart .ax { stroke: var(--hair); fill: none; }
+  .chart .gr { stroke: var(--grid); }
+  .chart .bud { stroke: var(--bad); stroke-dasharray: 5 4; fill: none; }
+  .chart text.bl { fill: var(--bad); }
+  .sum { display: flex; flex-direction: column; gap: 4px; }
+  .sum div { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .sum b { font-weight: 500; }
+  .tw { overflow-x: auto; border: 1px solid var(--hair); border-radius: 8px; background: var(--bg2); }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  th, td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--hair2); }
+  th { color: var(--faint); font-weight: 500; font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; }
+  th:first-child, td:first-child { text-align: left; }
+  tr:last-child td { border-bottom: 0; }
+  td.ok { color: var(--good); } td.over { color: var(--bad); }
+  td.err { color: var(--bad); text-align: left; white-space: normal; }
+  .btn.pri { border-color: rgba(143,216,255,0.45); }
+  @media (max-width: 520px) { h1 { font-size: 22px; } th, td { padding: 5px 7px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div>
+    <h1>FDFD engine benchmark</h1>
+    <div class="sub">Step time = twisted factor + forward solve + adjoint solve, median of N reps, in a Web Worker. <a href="index.html">back to the game</a></div>
+  </div>
+
+  <div class="ctl">
+    <label>Level <select id="level"></select></label>
+    <div class="fl">Engines <div class="chk" id="engines"></div></div>
+    <label>r list (cell = 50 nm / r) <input type="text" id="rs" value="1, 1.25, 1.5, 2, 2.5" inputmode="decimal"></label>
+    <label>Reps <input type="number" id="reps" value="5" min="1" max="99"></label>
+    <label>Budget (ms) <input type="number" id="budget" value="110" min="1"></label>
+    <div class="row"><button class="btn pri" id="run" disabled>Run</button><button class="btn" id="stop" disabled>Stop</button><button class="btn" id="copy" disabled>Copy results</button></div>
+  </div>
+  <div class="status" id="status">loading engines...</div>
+  <div class="prog"><i id="prog"></i></div>
+
+  <div class="chart"><svg id="chart" viewBox="0 0 760 380" role="img" aria-label="Step time versus cell size"></svg></div>
+  <div class="sum" id="sum"></div>
+  <div class="tw"><table id="tbl"><thead><tr>
+    <th>engine</th><th>r</th><th>cell nm</th><th>unknowns</th><th>factor ms</th><th>solve ms</th><th>step ms</th><th>vs js</th>
+  </tr></thead><tbody></tbody></table></div>
+  <p class="sum">webgpu: one batched solve of both sources; factor ms is the GPU time (timestamp queries,
+    when the browser offers them), solve ms the rest of the wall time (submit and readback).</p>
+</div>
+
+<script>
+'use strict';
+const COL = { js: 'var(--c-js)', wasm: 'var(--c-wasm)', wasm32: 'var(--c-wasm32)', webgpu: 'var(--c-webgpu)' };
+const ALL = ['js', 'wasm', 'wasm32', 'webgpu'];
+const $ = (id) => document.getElementById(id);
+const worker = new Worker('bench-worker.js');
+let results = [], running = false, info = null, backends = ['js'], runMeta = {};
+
+const f1 = (v) => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+const status = (t, warn) => { const e = $('status'); e.textContent = t; e.className = 'status' + (warn ? ' warn' : ''); };
+
+function setRunning(on) {
+  running = on;
+  $('run').disabled = on || !info; $('stop').disabled = !on;
+  $('copy').disabled = !results.length;
+}
+
+worker.onerror = (e) => status('worker error: ' + (e.message || 'failed to load') + (e.filename ? ' (' + e.filename + ':' + e.lineno + ')' : ''), true);
+
+worker.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.type === 'fatal') { status('fatal: ' + m.error, true); setRunning(false); return; }
+  if (m.type === 'ready') {
+    info = m; backends = m.backends;
+    $('level').innerHTML = m.levels.map((l, i) => `<option value="${i}">${l.title} (${l.nx}x${l.ny})</option>`).join('');
+    $('engines').innerHTML = ALL.map((n) => {
+      const ok = backends.includes(n);
+      return `<label class="${ok ? '' : 'off'}"><input type="checkbox" value="${n}" ${ok ? 'checked' : 'disabled'}><span class="sw" style="background:${COL[n]}"></span>${n}</label>`;
+    }).join('');
+    status(backends.length > 1 ? 'ready. backends: ' + backends.join(', ')
+      : 'ready, JS only: ' + (m.note || 'no wasm backend') + '.' + (m.hasScale ? '' : ' (levels.js has no scale(): using fallback)'), backends.length < 2);
+    setRunning(false);
+    const q = new URLSearchParams(location.search);
+    if (q.has('reps')) $('reps').value = q.get('reps');
+    if (q.has('rs')) $('rs').value = q.get('rs');
+    if (q.has('auto')) $('run').click();
+    return;
+  }
+  if (m.type === 'start') { status(`running ${m.engine} r=${m.r} (${m.k + 1}/${m.total})...`); $('prog').style.width = (100 * m.k / m.total) + '%'; return; }
+  if (m.type === 'point') {
+    results.push(m); $('prog').style.width = (100 * m.k / m.total) + '%';
+    render(); return;
+  }
+  if (m.type === 'done') { status('done.'); $('prog').style.width = '100%'; setRunning(false); render(); }
+  if (m.type === 'cancelled') { status('stopped.'); setRunning(false); render(); }
+};
+
+$('run').onclick = () => {
+  const engines = [...document.querySelectorAll('#engines input:checked')].map((i) => i.value);
+  const rs = $('rs').value.split(/[\s,;]+/).map(Number).filter((x) => x > 0 && isFinite(x)).sort((a, b) => a - b);
+  if (!engines.length || !rs.length) { status('pick at least one engine and one r', true); return; }
+  results = []; render();
+  runMeta = { level: info.levels[+$('level').value].id, reps: +$('reps').value || 5 };
+  setRunning(true);
+  worker.postMessage({ type: 'run', li: +$('level').value, rs, engines, reps: runMeta.reps });
+};
+$('stop').onclick = () => { worker.postMessage({ type: 'cancel' }); status('stopping after the current point...'); };
+$('budget').oninput = render;
+
+function ok(r) { return !r.error; }
+function jsAt(r) { return results.find((x) => x.engine === 'js' && x.r === r && ok(x)); }
+
+// finest grid within budget for one engine, log-log interpolation between neighbours
+function finest(eng, budget) {
+  const pts = results.filter((x) => x.engine === eng && ok(x)).map((x) => ({ d: x.d * 1000, t: x.stepMs, r: x.r })).sort((a, b) => a.d - b.d);
+  if (!pts.length) return null;
+  if (pts[0].t <= budget) return { nm: pts[0].d, r: pts[0].r, bound: 'finest measured' };
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i].t <= budget) {
+      const a = pts[i - 1], b = pts[i];
+      const s = (Math.log(budget) - Math.log(a.t)) / (Math.log(b.t) - Math.log(a.t));
+      const nm = Math.exp(Math.log(a.d) + s * (Math.log(b.d) - Math.log(a.d)));
+      return { nm, r: 50 / nm, bound: '' };
+    }
+  }
+  return { none: true, t: pts[pts.length - 1].t, nm: pts[pts.length - 1].d };
+}
+
+function render() {
+  const budget = +$('budget').value || 110;
+  $('copy').disabled = !results.length;
+  // table
+  const rows = results.slice().sort((a, b) => ALL.indexOf(a.engine) - ALL.indexOf(b.engine) || a.r - b.r);
+  $('tbl').tBodies[0].innerHTML = rows.map((x) => {
+    if (x.error) return `<tr><td>${x.engine}</td><td>${x.r}</td><td class="err" colspan="6">${x.error}</td></tr>`;
+    const j = jsAt(x.r), sp = j && x.engine !== 'js' ? (j.stepMs / x.stepMs).toFixed(2) + 'x' : x.engine === 'js' ? '1x' : '';
+    return `<tr><td><span class="sw" style="background:${COL[x.engine]}"></span> ${x.engine}</td><td>${x.r}</td><td>${(x.d * 1000).toFixed(1)}</td><td>${x.unknowns}</td>` +
+      `<td>${f1(x.factorMs)}</td><td>${f1(x.fwdMs)} + ${f1(x.adjMs)}</td><td class="${x.stepMs <= budget ? 'ok' : 'over'}">${f1(x.stepMs)}</td><td>${sp}</td></tr>`;
+  }).join('');
+  // summary
+  $('sum').innerHTML = ALL.filter((e) => results.some((x) => x.engine === e)).map((e) => {
+    const f = finest(e, budget);
+    const sw = `<span class="sw" style="background:${COL[e]}"></span>`;
+    if (!f) return `<div>${sw}<b>${e}</b> no valid points</div>`;
+    if (f.none) return `<div>${sw}<b>${e}</b> over budget everywhere (coarsest ${f.nm.toFixed(1)} nm: ${f1(f.t)} ms)</div>`;
+    return `<div>${sw}<b>${e}</b> finest grid within budget: <b>${f.nm.toFixed(1)} nm</b> (r=${f.r.toFixed(2)})${f.bound ? ' (' + f.bound + ', finer not measured)' : ''}</div>`;
+  }).join('');
+  chart(budget);
+}
+
+function chart(budget) {
+  const W = 760, H = 380, ml = 52, mr = 14, mt = 12, mb = 42, svg = $('chart');
+  const pts = results.filter(ok);
+  const xs = pts.map((p) => p.d * 1000), ys = pts.map((p) => p.stepMs).concat([budget]);
+  let x0 = Math.min(...xs, 50 / 2.5), x1 = Math.max(...xs, 50);
+  x0 *= 0.93; x1 *= 1.07;
+  let y0 = Math.min(...ys) / 1.5, y1 = Math.max(...ys) * 1.5;
+  const dec = (v, up) => Math.pow(10, (up ? Math.ceil : Math.floor)(Math.log10(v)));
+  y0 = Math.max(0.1, dec(y0, false)); y1 = dec(y1, true);
+  if (y1 <= y0) y1 = y0 * 10;
+  const X = (v) => ml + (Math.log(v) - Math.log(x0)) / (Math.log(x1) - Math.log(x0)) * (W - ml - mr);
+  const Y = (v) => mt + (1 - (Math.log(v) - Math.log(y0)) / (Math.log(y1) - Math.log(y0))) * (H - mt - mb);
+  let s = '';
+  for (let v = y0; v <= y1 * 1.001; v *= 10) {
+    s += `<line class="gr" x1="${ml}" x2="${W - mr}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${ml - 6}" y="${Y(v) + 4}" text-anchor="end">${v >= 1 ? v : v.toFixed(1)}</text>`;
+    for (let k = 2; k < 10; k++) { const u = v * k; if (u < y1) s += `<line class="gr" style="opacity:.4" x1="${ml}" x2="${W - mr}" y1="${Y(u)}" y2="${Y(u)}"/>`; }
+  }
+  const ticks = [20, 25, 30, 33.3, 40, 50, 60].filter((t) => t >= x0 && t <= x1);
+  for (const t of ticks) s += `<line class="gr" x1="${X(t)}" x2="${X(t)}" y1="${mt}" y2="${H - mb}"/><text x="${X(t)}" y="${H - mb + 16}" text-anchor="middle">${t}</text>`;
+  s += `<rect class="ax" x="${ml}" y="${mt}" width="${W - ml - mr}" height="${H - mt - mb}"/>`;
+  s += `<text x="${(ml + W - mr) / 2}" y="${H - 6}" text-anchor="middle">cell size (nm); finer to the left</text>`;
+  s += `<text transform="translate(13 ${(mt + H - mb) / 2}) rotate(-90)" text-anchor="middle">step time (ms)</text>`;
+  s += `<line class="bud" x1="${ml}" x2="${W - mr}" y1="${Y(budget)}" y2="${Y(budget)}"/><text class="bl" x="${W - mr - 4}" y="${Y(budget) - 5}" text-anchor="end">budget ${budget} ms</text>`;
+  for (const e of ALL) {
+    const p = pts.filter((q) => q.engine === e).sort((a, b) => a.d - b.d);
+    if (!p.length) continue;
+    s += `<polyline fill="none" stroke="${COL[e]}" stroke-width="2" points="${p.map((q) => X(q.d * 1000) + ',' + Y(q.stepMs)).join(' ')}"/>`;
+    for (const q of p) s += `<circle cx="${X(q.d * 1000)}" cy="${Y(q.stepMs)}" r="3.5" fill="${COL[e]}"><title>${e} r=${q.r}: ${f1(q.stepMs)} ms at ${(q.d * 1000).toFixed(1)} nm</title></circle>`;
+  }
+  if (!pts.length) s += `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">no data yet</text>`;
+  svg.innerHTML = s;
+}
+
+$('copy').onclick = async () => {
+  const budget = +$('budget').value || 110;
+  const rows = results.slice().sort((a, b) => ALL.indexOf(a.engine) - ALL.indexOf(b.engine) || a.r - b.r);
+  const md = ['| engine | r | cell nm | unknowns | factor ms | solve ms | step ms | vs js |', '|---|---|---|---|---|---|---|---|']
+    .concat(rows.map((x) => {
+      if (x.error) return `| ${x.engine} | ${x.r} | error: ${x.error} | | | | | |`;
+      const j = jsAt(x.r);
+      return `| ${x.engine} | ${x.r} | ${(x.d * 1000).toFixed(1)} | ${x.unknowns} | ${f1(x.factorMs)} | ${f1(x.fwdMs)} + ${f1(x.adjMs)} | ${f1(x.stepMs)} | ${j ? (j.stepMs / x.stepMs).toFixed(2) + 'x' : ''} |`;
+    })).join('\n');
+  const fin = {};
+  for (const e of ALL) { const f = finest(e, budget); if (f) fin[e] = f; }
+  const out = JSON.stringify({ ua: navigator.userAgent, level: runMeta.level, reps: runMeta.reps, budgetMs: budget, finestWithinBudget: fin, results }, null, 1) + '\n\n' + md + '\n';
+  try { await navigator.clipboard.writeText(out); status('copied to clipboard.'); }
+  catch (e) { status('clipboard unavailable; results are in the console.', true); console.log(out); }
+};
+
+render();
+</script>
+</body>
+</html>

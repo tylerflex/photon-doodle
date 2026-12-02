@@ -260,3 +260,28 @@ details.more[open] { display: flex; flex-direction: column; gap: 6px; }
 .skinpop button.on { color: var(--ink); border-color: var(--hair); background: var(--bg3); }
 /* the fab status keeps one line, so passing and failing do not move the panel */
 .fabinfo .drc { height: 1.45em; line-height: 1.45em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* grid / engine controls and the stats line with its step-time bar */
+#gridRow, #engRow { display: flex; flex-direction: column; gap: 7px; }
+#gridRow .lab, #engRow .lab { color: var(--faint); font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; display: flex; justify-content: space-between; }
+#gridRow .lab span { letter-spacing: 0.04em; text-transform: none; color: var(--faint); }
+#stats { color: var(--faint); font-size: 11px; line-height: 1.5; }
+#stats .warn { color: var(--warn); }
+/* simulation settings: a collapsible block at the foot of the panel, set off by a tinted ground */
+.simsec { margin-top: auto; border: 1px solid var(--hair); border-radius: 6px; background: var(--hair2); }
+.simsec > summary { list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: 8px; padding: 8px 10px; }
+.simsec > summary::-webkit-details-marker { display: none; }
+.simsec > summary::before { content: '\25B8'; color: var(--faint); font-size: 10px; transition: transform 0.15s; }
+.simsec[open] > summary::before { transform: rotate(90deg); }
+.simsec > summary:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; border-radius: 6px; }
+.simsec .simt { color: var(--dim); font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; }
+#simSum { margin-left: auto; color: var(--faint); font-size: 10px; text-align: right; font-variant-numeric: tabular-nums; }
+#simSum .warn { color: var(--warn); }
+.simbody { display: flex; flex-direction: column; gap: 7px; padding: 2px 10px 10px; border-top: 1px solid var(--hair2); }
+@media (prefers-reduced-motion: reduce) { .simsec > summary::before { transition: none; } }
+#gpuHelp { font-size: 11px; line-height: 1.5; margin-top: 2px; color: var(--faint); }
+#gpuHelp a { color: var(--warn); }
+#stats .sbar { display: inline-block; width: 40px; height: 6px; border-radius: 3px; background: var(--hair); vertical-align: middle; margin-right: 4px; position: relative; overflow: hidden; }
+#stats .sbar i { display: block; height: 100%; background: var(--good, #7ee0a0); }
+#stats .sbar.over i { background: var(--warn, #e8b04a); }
+#stats .sbar::after { content: ''; position: absolute; left: 66.7%; top: 0; bottom: 0; width: 1px; background: var(--ink); opacity: 0.6; }

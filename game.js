@@ -7,7 +7,12 @@
  */
 (function () {
   'use strict';
-  const { D, LEVELS } = window.COMPONENT_LEVELS;
+  const { D: D0, LEVELS } = window.COMPONENT_LEVELS;
+  // D is the cell size of the grid the worker actually runs (geo.d); D0 = 50 nm is the authoring grid (r = 1)
+  let D = D0;
+  // level with its cell-index fields (design, ports, nx, ny) scaled to resolution r (identity at r = 1 or without scale())
+  const scaledLevel = (i, r) => { const sc = window.COMPONENT_LEVELS.scale; return !sc || !r || r === 1 ? LEVELS[i] : sc(LEVELS[i], r); };
+  let LC = LEVELS[0];                    // LEVELS[li] at the current grid's resolution
   const LS = window.LS;
   const $ = id => document.getElementById(id);
 
@@ -22,7 +27,7 @@
   const worker = new Worker('worker.js?v=3950661fbe');
   // a second worker sweeps the spectrum of the latest design, so the curve
   // follows the drawing and the optimizer without slowing either
-  const specWorker = new Worker('worker.js?v=3950661fbe');
+  const specWorker = new Worker('worker.js?v=3950661fbe', { name: 'spec' });
   let specSent = 0, specBusy = false, specStale = false, specPart = null;
   const cv = $('cv'), ctx = cv.getContext('2d');
   let li = 0, geo = null, mask = null;
@@ -32,6 +37,41 @@
   let contour = null, structDirty = true;
   let tool = 'add', brushR = 0.12, view = 'wave', showSens = false, robust = false;
   let optimizing = false, seq = 0, pending = [], undo = [];
+  // grid choice: r in {1, 1.25, 1.5, 2}, every visit starts at 50 nm (r = 1);
+  // engine choice (persisted): backend null = the worker's default
+  const RES_OPTS = [[1, '50'], [1.25, '40'], [1.5, '33'], [2, '25']];
+  const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } };
+  let resSel = 1;
+  let backendSel = lsGet('odg.component.backend') || null, backendAsked = '', specBackend = null;
+  let resShown = 1, backendList = ['js'], engine = 'js', keepPhi = null, gpuError = null, gpuProbe = null, gpuPage = '';
+  // when WebGPU fails: where to read up on it (a fixed block under the stats
+  // line, which is redrawn every step and would swallow clicks)
+  const GPU_LINKS = {
+    chrome: ['https://developer.chrome.com/docs/web-platform/webgpu/troubleshooting-tips', 'Enable WebGPU in Chrome'],
+    report: ['https://webgpureport.org/', 'Check what your browser offers'],
+    support: ['https://github.com/gpuweb/gpuweb/wiki/Implementation-Status', 'Browser support'],
+  };
+  function showGpuHelp() {
+    let el = $('gpuHelp');
+    if (!el) {
+      const st = $('stats'); if (!st) return;
+      el = document.createElement('div'); el.id = 'gpuHelp'; st.after(el);
+    }
+    el.hidden = !gpuError;
+    if (!gpuError) return;
+    // no API at all: a browser question; else (no or only a software adapter, a failing GPU): drivers and flags
+    const keys = /navigator\.gpu missing/.test(gpuError) ? ['support', 'report'] : ['chrome', 'report'];
+    el.innerHTML = 'WebGPU help: ' + keys.map(k => `<a href="${GPU_LINKS[k][0]}" target="_blank" rel="noopener">${GPU_LINKS[k][1]}</a>`).join(' &middot; ');
+  }
+  // when the worker gets no GPU: does the page get one? (tells a blocked worker from a blocked page)
+  async function probeGpu() {
+    try {
+      const ad = navigator.gpu && await navigator.gpu.requestAdapter();
+      gpuPage = !navigator.gpu ? 'page: no navigator.gpu' : ad ? 'page: adapter ok' : 'page: no adapter either';
+    } catch (e) { gpuPage = 'page: ' + (e && e.message || e); }
+  }
+  let lowered = null;                    // { from (nm), t } after an autoLowered message
   let hist = [], spec = null;
   let cursor = null, drawing = null;
   let off = null, offImg = null, sensCv = null, zoneCv = null, drcCv = null, drcSpots = [];
@@ -98,7 +138,8 @@
     const L = LEVELS[i], R = L.rules;
     emit('level', { li: i, rules: !!R });
     shownTier = ''; runBest = null;
-    geo = null; st = null; asm = null; phi = null; re = null; im = null; sens = null; hist = []; spec = null; undo = []; pending = [];
+    backendAsked = ''; keepPhi = null;
+    geo = null; D = D0; LC = LEVELS[i]; st = null; asm = null; phi = null; re = null; im = null; sens = null; hist = []; spec = null; undo = []; pending = [];
     drcCv = null; drcSpots = []; curKey = null;
     setOpt(false, true);
     setFab(false);
@@ -115,7 +156,7 @@
     $('hint').innerHTML = '<b>drag</b> add &middot; <b>shift-drag</b> remove &middot; <b>scroll</b> brush &middot; <b>space</b> optimize &middot; <b>z</b> undo';
     $('scoreWhat').textContent = scoreWhat(L);
     $('scoreV').textContent = '–'; $('scoreV').classList.remove('stale');
-    specWorker.postMessage({ type: 'level', li: i }); specBusy = false; specStale = false; specPart = null;
+    specBusy = false; specStale = false; specPart = null;
     setSpec(L.lambdas.length > 1);
     buildLevels(); buildLadder(L); renderDex();
     const multi = L.lambdas.length > 1;
@@ -131,7 +172,7 @@
         seg.appendChild(b);
       });
     }
-    worker.postMessage({ type: 'level', li: i });
+    worker.postMessage({ type: 'level', li: i, res: resSel });
     $('smooth').value = L.smooth ?? 0.3;
     sendParams();
   }
@@ -177,12 +218,108 @@
     clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2200);
   }
 
+  // ------------------------------------------------------------- grid / engine
+  // a cell size in nm from r (1..2) or from a size already in nm
+  const nmOf = x => Math.round(x < 5 ? 50 / x : x);
+  const cellNm = () => { const v = D * 1000; return Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1); };
+  // the spectrum worker follows the main worker: same engine, same grid (the picked r, never 'auto')
+  // (the spectrum sweeps stay on the CPU: f32 wasm instead of the GPU)
+  const specEngine = () => (engine === 'webgpu' ? 'wasm32' : engine);
+  function syncSpecWorker() {
+    if (!geo) return;
+    const se = specEngine();
+    if (se !== specBackend) { specWorker.postMessage({ type: 'backend', name: se }); specBackend = se; }
+    specWorker.postMessage({ type: 'level', li, res: geo.r || 1 });
+    specBusy = false; specStale = false; specPart = null;
+  }
+  // a saved engine choice is sent once per level, if the worker offers it
+  function applyBackendPref() {
+    // a saved WebGPU choice on a browser where the GPU failed: WASM f32
+    if (backendSel === 'webgpu' && gpuError && engine !== 'wasm32' && backendList.includes('wasm32')) {
+      if (backendAsked !== 'wasm32') { backendAsked = 'wasm32'; worker.postMessage({ type: 'backend', name: 'wasm32' }); }
+      return;
+    }
+    if (!backendSel || !backendList.includes(backendSel)) return;
+    if (engine === backendSel) { backendAsked = ''; return; }
+    if (backendAsked === backendSel) return;
+    backendAsked = backendSel;
+    worker.postMessage({ type: 'backend', name: backendSel });
+  }
+  const ENG_LABEL = { js: 'JS', wasm: 'WASM', wasm32: 'WASM f32', webgpu: 'WebGPU' };
+  function segFill(box, opts, cur, onPick) {
+    box.innerHTML = '';
+    for (const [v, label] of opts) {
+      const b = document.createElement('button');
+      b.textContent = label; b.className = String(v) === String(cur) ? 'on' : '';
+      b.onclick = () => onPick(v);
+      box.appendChild(b);
+    }
+  }
+  function buildGridCtl() {
+    const gs = $('gridSeg'), es = $('engSeg');
+    if (!gs || !es || !geo) return;
+    // an engine without resolution support (no scale() / no r in the level message) gets no grid choice
+    const canRes = geo.r != null && !!window.COMPONENT_LEVELS.scale;
+    $('gridRow').style.display = canRes ? '' : 'none';
+    segFill(gs, RES_OPTS, resShown, pickRes);
+    const nb = backendList.length;
+    $('engRow').style.display = nb > 1 ? '' : 'none';
+    segFill(es, backendList.map(n => [n, ENG_LABEL[n] || n]), engine, pickBackend);
+  }
+  function pickRes(v) {
+    if (v === resShown) return;
+    resSel = v;
+    // keep the design: the worker re-inits the level at the new grid, then takes the old grid's phi (r = old grid) and resamples
+    keepPhi = phi && geo ? { phi: Float32Array.from(phi), r: geo.r || 1 } : null;
+    worker.postMessage({ type: 'level', li, res: v });
+    resShown = v; buildGridCtl();
+  }
+  function pickBackend(n) {
+    if (n === engine) return;
+    backendSel = n; lsSet('odg.component.backend', n); backendAsked = n;
+    worker.postMessage({ type: 'backend', name: n });
+  }
+  // bilinear sample of a full-grid field p (nx x ny, cell size d) at (x, y) in um
+  function sampleAt(p, nx, ny, d, x, y) {
+    const u = Math.max(0, Math.min(nx - 1, x / d - 0.5)), v = Math.max(0, Math.min(ny - 1, y / d - 0.5));
+    const a = Math.min(nx - 2, Math.floor(u)), b = Math.min(ny - 2, Math.floor(v)), fu = u - a, fv = v - b;
+    return (1 - fu) * ((1 - fv) * p[b + a * ny] + fv * p[b + 1 + a * ny]) + fu * ((1 - fv) * p[b + (a + 1) * ny] + fv * p[b + 1 + (a + 1) * ny]);
+  }
+  // a saved full-grid phi (cell size d0) onto the current grid
+  function resampleFull(a, nx0, ny0, d0) {
+    const out = new Float32Array(geo.nx * geo.ny);
+    for (let i = 0; i < geo.nx; i++) for (let j = 0; j < geo.ny; j++) out[j + i * geo.ny] = sampleAt(a, nx0, ny0, d0, (i + 0.5) * D, (j + 0.5) * D);
+    return out;
+  }
+
   // ------------------------------------------------------------- worker
   worker.onmessage = e => {
     const m = e.data;
     if (m.li !== li) return;
+    if (m.type === 'autoLowered') {
+      // from / to are r values (or nm if the worker sends sizes; nmOf takes both)
+      lowered = { from: nmOf(m.from), t: performance.now() };
+      toast(`Auto resolution: cells ${nmOf(m.from)} nm to ${nmOf(m.to)} nm to hold the frame rate`);
+      setTimeout(() => { if (st) updatePanel(); }, 6200);
+      return;
+    }
+    // messages from the grid before a resolution change must not mix with the new one
+    if (!geo && m.type !== 'level') return;
+    if (m.type === 'state' && m.d != null && Math.abs(m.d - D) > 1e-9) return;
     if (m.type === 'level') {
+      const old = geo;
       geo = m;
+      D = m.d || D0;
+      LC = scaledLevel(li, m.r);
+      if (old && (old.nx !== m.nx || old.ny !== m.ny)) { pending = []; phi = null; re = null; im = null; sens = null; asm = null; hist = []; spec = null; }
+      if (m.res != null && m.res !== 'auto') resShown = m.res; else resShown = 'auto';
+      backendList = m.backends || ['js'];
+      engine = m.backend || 'js';
+      gpuError = m.gpuError || null; showGpuHelp();
+      if (gpuError && !gpuProbe) gpuProbe = probeGpu();
+      syncSpecWorker();
+      applyBackendPref();
+      buildGridCtl();
       const N = m.nx * m.ny;
       mask = new Uint8Array(N);
       const [i0, i1, j0, j1] = m.design;
@@ -196,11 +333,20 @@
       layout();
       // window.CD_AUTO_OPT (single.html): a level that starts with a shape
       // optimizes as soon as it loads
-      if (window.CD_AUTO_OPT && !heldPause && LEVELS[li].init !== 'empty') setOpt(true);
+      if (window.CD_AUTO_OPT && !heldPause && LEVELS[li].init !== 'empty' && !old) setOpt(true);
+      $('speedV').textContent = (+$('speed').value * D * 1000).toFixed(0) + ' nm/step';
+      // a new level or grid starts the worker with the sensitivity off: keep it in step with the button
+      if (showSens) worker.postMessage({ type: 'sens', on: true });
+      if (keepPhi) { const kp = keepPhi; keepPhi = null; worker.postMessage({ type: 'setPhi', phi: kp.phi, seq: ++seq, reinit: true, r: kp.r }); }
       return;
     }
     if (m.type === 'state') {
       st = m;
+      if (m.gpuError !== undefined && m.gpuError !== gpuError) { gpuError = m.gpuError; showGpuHelp(); applyBackendPref(); if (gpuError && !gpuProbe) gpuProbe = probeGpu(); }
+      // the GPU came up after the level started: its button appears
+      if (m.backends && m.backends.join() !== backendList.join()) { backendList = m.backends; applyBackendPref(); buildGridCtl(); }
+      // the worker switched engine (a pick, or a fallback): move the button too
+      if (m.backend && m.backend !== engine) { engine = m.backend; if (specEngine() !== specBackend) syncSpecWorker(); buildGridCtl(); }
       const first = !phi;
       phi = m.phi; re = m.re; im = m.im;
       // ?best in the URL: a level opens with its saved best design
@@ -222,9 +368,9 @@
       requestSpec(); drawSpectrum();
       return;
     }
-    if (m.type === 'assess') { onAssess(m); return; }
+    if (m.type === 'assess') { if (m.phi && m.phi.length !== geo.nx * geo.ny) return; onAssess(m); return; }
     if (m.type === 'restored') { if (m.failing) toast(`Back to the best design of this run that passes the fab check (${m.worst.toFixed(2)} dB)`); return; }
-    if (m.type === 'fab') { renderFab(m); return; }
+    if (m.type === 'fab') { if (m.phi && m.phi.length !== geo.nx * geo.ny) return; renderFab(m); return; }
   };
   specWorker.onmessage = e => {
     const m = e.data;
@@ -273,11 +419,12 @@
   function shareText() {
     const L = LEVELS[li], key = bestKey(L), sc = best[key];
     if (sc == null || !geo) return null;
-    const [i0, i1, j0, j1] = geo.design, w = i1 - i0, h = j1 - j0;
+    let [i0, i1, j0, j1] = geo.design, w = i1 - i0, h = j1 - j0;
     let des = null, label = '', clean = true;
     if (L.rules) {
       const es = Object.values(dexOf(L)).filter(e => e.clean != null).sort((a, b) => b.clean - a.clean);
-      if (es.length) { des = decPhi(es[0].phi); label = es[0].label; }
+      // saved designs are on the 50 nm grid, whatever the current one is
+      if (es.length) { des = decPhi(es[0].phi); label = es[0].label; w = L.design[1] - L.design[0]; h = L.design[3] - L.design[2]; }
     }
     if (!des && phi) {
       des = new Float32Array(w * h);
@@ -331,7 +478,7 @@
     const des = entry ? decPhi(entry.phi) : null, F = new Float32Array(RW * RH);
     for (let a = 0; a < RW; a++) for (let b = 0; b < RH; b++) {
       const i = i0 - M + a, j = j0 - M + b, inBox = i >= i0 && i < i1 && j >= j0 && j < j1;
-      F[b + a * RH] = inBox ? (des ? des[(j - j0) + (i - i0) * h] : -0.05) : LS.sdShapes((i + 0.5) * D, (j + 0.5) * D, L.fixed);
+      F[b + a * RH] = inBox ? (des ? des[(j - j0) + (i - i0) * h] : -0.05) : LS.sdShapes((i + 0.5) * D0, (j + 0.5) * D0, L.fixed);
     }
     const c = document.createElement('canvas'); c.width = c.height = size;
     const g = c.getContext('2d'), img = g.createImageData(size, size), sc = size / Math.max(RW, RH);
@@ -343,7 +490,7 @@
         const a = Math.min(RW - 2, Math.floor(u)), b = Math.min(RH - 2, Math.floor(v)), fu = u - a, fv = v - b;
         val = (1 - fu) * ((1 - fv) * F[b + a * RH] + fv * F[b + 1 + a * RH]) + fu * ((1 - fv) * F[b + (a + 1) * RH] + fv * F[b + 1 + (a + 1) * RH]);
       }
-      const t = Math.max(0, Math.min(1, 0.5 + val / (1.2 / sc * D))), q = 4 * (px + py * size);
+      const t = Math.max(0, Math.min(1, 0.5 + val / (1.2 / sc * D0))), q = 4 * (px + py * size);
       for (let k = 0; k < 3; k++) img.data[q + k] = Math.round(bg[k] + (si[k] - bg[k]) * t);
       img.data[q + 3] = 255;
     }
@@ -512,11 +659,26 @@
       bars.appendChild(bar('lost' + (multi ? ` @${Math.round(lam * 1000)}` : ''), Math.max(0, 1 - sum - m.R[l]), false, null));
     });
     drawSpark();
-    const g = geo;
+    // the closed Simulation block's one-line summary
+    const sum = $('simSum');
+    if (sum) sum.innerHTML = `${cellNm()} nm &middot; ${ENG_LABEL[engine] || engine}` +
+      (m.stepMs > 0 ? ` &middot; ${m.stepMs.toFixed(0)} ms` : '') +
+      (gpuError || m.wasmError ? ' <span class="warn" title="See the notes inside">&#9888;</span>' : '');
     $('stats').innerHTML =
-      `FDFD ${g.nx}&times;${g.ny} = ${(g.nx * g.ny).toLocaleString()} unknowns, 50 nm cells<br>` +
+      (m.gpuWarming && engine !== 'webgpu' ? 'WebGPU warming up (compiling the solver)<br>' : '') +
+      (m.wasmError ? `<span class="warn">no WASM: ${m.wasmError.replace(/[<&]/g, '')}</span><br>` : '') +
+      (gpuError ? `<span class="warn">no WebGPU: ${gpuError.replace(/[<&]/g, '')}${gpuPage ? ` (${gpuPage.replace(/[<&]/g, '')})` : ''}</span><br>` : '') +
+      (lowered && performance.now() - lowered.t < 6000 ? `<span class="warn">auto-lowered from ${lowered.from} nm</span><br>` : '') +
+      stepBar(m) +
       `refactor ${m.tf.toFixed(0)} ms, solves ${m.ts.toFixed(0)} ms` + (robust && optimizing ? ' (3 etch cases)' : '') +
       (optimizing ? `, ${itRate.toFixed(1)} steps/s` : '');
+  }
+  // step time against the budget: a small bar (green under, amber over); the budget sits at 2/3 of the bar
+  function stepBar(m) {
+    const ms = m.stepMs, bud = m.budgetMs || (geo && geo.budgetMs);
+    if (!(ms > 0) || !(bud > 0)) return '';
+    const over = ms > bud, w = Math.min(100, 66.7 * ms / bud).toFixed(0);
+    return `<span class="sbar${over ? ' over' : ''}" title="median step time vs budget"><i style="width:${w}%"></i></span> step ${ms.toFixed(0)} ms / ${bud.toFixed(0)} ms budget<br>`;
   }
   function caseName(dl) { return dl < 0 ? `${nm(-dl)} narrower` : dl > 0 ? `${nm(dl)} wider` : 'as drawn'; }
   function renderFabInfo(L, stale) {
@@ -656,11 +818,14 @@
     if (t.holes) parts.push(`${t.holes} hole${t.holes > 1 ? 's' : ''}`);
     return parts.join(' · ');
   }
+  // saved designs (design box only) are always stored on the 50 nm grid (r = 1); on a finer grid they are resampled both ways
   function encPhi(p) {
-    const [i0, i1, j0, j1] = geo.design, w = i1 - i0, h = j1 - j0;
+    const fine = Math.abs(D - D0) > 1e-9;
+    const [i0, i1, j0, j1] = fine ? LEVELS[li].design : geo.design, w = i1 - i0, h = j1 - j0;
     let s = '';
     for (let i = 0; i < w; i++) for (let j = 0; j < h; j++) {
-      const q = Math.max(-127, Math.min(127, Math.round(p[(j0 + j) + (i0 + i) * geo.ny] / 0.0025)));
+      const val = fine ? sampleAt(p, geo.nx, geo.ny, D, (i0 + i + 0.5) * D0, (j0 + j + 0.5) * D0) : p[(j0 + j) + (i0 + i) * geo.ny];
+      const q = Math.max(-127, Math.min(127, Math.round(val / 0.0025)));
       s += String.fromCharCode(q & 255);
     }
     return btoa(s);
@@ -669,6 +834,21 @@
     const s = atob(str), a = new Float32Array(s.length);
     for (let k = 0; k < s.length; k++) { const c = s.charCodeAt(k); a[k] = (c > 127 ? c - 256 : c) * 0.0025; }
     return a;
+  }
+  // a saved design on the current grid's design box (w x h of geo.design)
+  function decPhiGrid(str) {
+    const a = decPhi(str);
+    if (Math.abs(D - D0) <= 1e-9) return a;
+    const [a0, a1, b0, b1] = LEVELS[li].design, w0 = a1 - a0, h0 = b1 - b0;
+    const [i0, i1, j0, j1] = geo.design, w = i1 - i0, h = j1 - j0, out = new Float32Array(w * h);
+    for (let i = 0; i < w; i++) for (let j = 0; j < h; j++) {
+      // position in um -> index in the 50 nm box
+      const u = (i0 + i + 0.5) * D / D0 - 0.5 - a0, v = (j0 + j + 0.5) * D / D0 - 0.5 - b0;
+      const uu = Math.max(0, Math.min(w0 - 1, u)), vv = Math.max(0, Math.min(h0 - 1, v));
+      const p = Math.min(w0 - 2, Math.floor(uu)), q = Math.min(h0 - 2, Math.floor(vv)), fu = uu - p, fv = vv - q;
+      out[j + i * h] = (1 - fu) * ((1 - fv) * a[q + p * h0] + fv * a[q + 1 + p * h0]) + fu * ((1 - fv) * a[q + (p + 1) * h0] + fv * a[q + 1 + (p + 1) * h0]);
+    }
+    return out;
   }
   function recordDex(L, m, clean, medalToasted) {
     const dx = dexOf(L), t = m.topo, key = `${t.anchored}/${t.islands}/${t.holes}`;
@@ -692,7 +872,7 @@
     else [...$('dex').children].forEach(c => c.classList.toggle('cur', c.dataset.key === key));
   }
   function drawThumb(c, str) {
-    const [i0, i1, j0, j1] = geo ? geo.design : LEVELS[li].design, w = i1 - i0, h = j1 - j0, F = 2;
+    const [i0, i1, j0, j1] = LEVELS[li].design, w = i1 - i0, h = j1 - j0, F = 2;  // saved designs are on the 50 nm grid
     const a = decPhi(str);
     c.width = w * F; c.height = h * F;
     const g = c.getContext('2d'), img = g.createImageData(w * F, h * F), d = img.data;
@@ -731,7 +911,7 @@
   function restore(e) {
     if (!geo || !phi) return;
     pushUndo();
-    const [i0, i1, j0, j1] = geo.design, h = j1 - j0, a = decPhi(e.phi), full = Float32Array.from(phi);
+    const [i0, i1, j0, j1] = geo.design, h = j1 - j0, a = decPhiGrid(e.phi), full = Float32Array.from(phi);
     for (let i = i0; i < i1; i++) for (let j = j0; j < j1; j++) full[j + i * geo.ny] = a[(j - j0) + (i - i0) * h];
     phi = full; structDirty = true; pending = [];
     worker.postMessage({ type: 'setPhi', phi: full, seq: ++seq, reinit: true });
@@ -858,7 +1038,7 @@
     let own = {};
     if (skin.field) {
       if (structDirty && phi) { contour = LS.contour(phi, nx, ny, D); structDirty = false; }
-      const L = LEVELS[li];
+      const L = LC;                       // port indices at the current grid
       const ports = L.ports.map((p, k) => {
         const cc = 0.5 * (p.lo + p.hi) * D, a = (p.idx + 0.5) * D, half = 0.42;
         return { name: p.name, input: k === 0, info: !!p.info, T: k === 0 ? null : st.T[st.viewLam][k],
@@ -980,7 +1160,7 @@
     ctx.beginPath(); ctx.moveTo(sb0x, sb0y); ctx.lineTo(sb0x + sbw, sb0y); ctx.stroke();
     ctx.fillStyle = col('ink', 0.7); ctx.fillText('1 µm', sb0x + sbw + 6 * dpr, sb0y + 3 * dpr);
     // ports
-    if (st && !own.ports) L.ports.forEach((p, k) => {
+    if (st && !own.ports) LC.ports.forEach((p, k) => {
       const c = 0.5 * (p.lo + p.hi) * D, a = (p.idx + 0.5) * D;
       const half = 0.42;
       let A, B, lx, ly, align = 'left';
@@ -1024,7 +1204,7 @@
   // ------------------------------------------------------------- editing
   // symmetric levels repeat every edit at all of its images, as the worker does
   const SYM_NOTE = { d2: 'mirrored across both guides', c4: 'same at every quarter turn', c4v: 'mirrored across both guides and both diagonals', my: 'mirrored top to bottom', adiag: 'mirrored across the diagonal' };
-  const editSegs = (ax, ay, bx, by) => (LEVELS[li].sym ? LS.symSegments(LEVELS[li].design, D, LEVELS[li].sym, ax, ay, bx, by) : [[ax, ay, bx, by]]);
+  const editSegs = (ax, ay, bx, by) => (LEVELS[li].sym ? LS.symSegments(LC.design, D, LEVELS[li].sym, ax, ay, bx, by) : [[ax, ay, bx, by]]);
   function applyStroke(p) {
     if (!phi) return;
     for (const [ax, ay, bx, by] of editSegs(p.ax, p.ay, p.bx, p.by)) LS.stroke(phi, geo.nx, geo.ny, D, mask, ax, ay, bx, by, p.r, p.add);
@@ -1033,7 +1213,12 @@
     if (!anyKeep || !phi) return;
     for (let k = 0; k < phi.length; k++) if (mask[k] && keepLS[k] > -0.3) phi[k] = Math.min(phi[k], -keepLS[k]);
   }
-  function pushUndo() { if (phi) { undo.push(Float32Array.from(phi)); if (undo.length > 40) undo.shift(); } }
+  // undo entries remember their grid; popped on another grid they are resampled
+  function pushUndo() {
+    if (!phi || !geo) return;
+    const a = Float32Array.from(phi); a._nx = geo.nx; a._ny = geo.ny; a._d = D;
+    undo.push(a); if (undo.length > 40) undo.shift();
+  }
   function sendStroke(ax, ay, bx, by, add) {
     const m = { type: 'stroke', ax, ay, bx, by, r: brushR, add, seq: ++seq };
     worker.postMessage(m); pending.push(m); applyStroke(m); applyKeepLocal(); structDirty = true;
@@ -1101,8 +1286,10 @@
   }, { passive: false });
 
   function doUndo() {
-    if (!undo.length) return;
-    phi = undo.pop(); structDirty = true; pending = [];
+    if (!undo.length || !geo) return;
+    let a = undo.pop();
+    if (a._nx !== geo.nx || a._ny !== geo.ny || Math.abs(a._d - D) > 1e-9) a = resampleFull(a, a._nx, a._ny, a._d);
+    phi = a; structDirty = true; pending = [];
     worker.postMessage({ type: 'setPhi', phi: Float32Array.from(phi), seq: ++seq });
   }
   function setTool(t) {
