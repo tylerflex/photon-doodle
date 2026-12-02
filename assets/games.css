@@ -260,3 +260,14 @@ details.more[open] { display: flex; flex-direction: column; gap: 6px; }
 .skinpop button.on { color: var(--ink); border-color: var(--hair); background: var(--bg3); }
 /* the fab status keeps one line, so passing and failing do not move the panel */
 .fabinfo .drc { height: 1.45em; line-height: 1.45em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* grid / engine controls and the stats line with its step-time bar */
+#gridRow, #engRow { display: flex; flex-direction: column; gap: 7px; }
+#gridRow .lab, #engRow .lab { color: var(--faint); font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; display: flex; justify-content: space-between; }
+#gridRow .lab span { letter-spacing: 0.04em; text-transform: none; color: var(--faint); }
+#stats { color: var(--faint); font-size: 11px; line-height: 1.5; }
+#stats .warn { color: var(--warn); }
+#stats .sbar { display: inline-block; width: 40px; height: 6px; border-radius: 3px; background: var(--hair); vertical-align: middle; margin-right: 4px; position: relative; overflow: hidden; }
+#stats .sbar i { display: block; height: 100%; background: var(--good, #7ee0a0); }
+#stats .sbar.over i { background: var(--warn, #e8b04a); }
+#stats .sbar::after { content: ''; position: absolute; left: 66.7%; top: 0; bottom: 0; width: 1px; background: var(--ink); opacity: 0.6; }

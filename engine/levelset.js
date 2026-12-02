@@ -144,19 +144,13 @@
     const dist = new Float64Array(N).fill(INF);
     const fixed = new Uint8Array(N);
     for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {
-      const k = j + i * ny, p = phi[k];
+      const k = j + i * ny, p = phi[k], pp = p > 0;
       let near = false, best = INF;
-      const nb = [[i - 1, j], [i + 1, j], [i, j - 1], [i, j + 1]];
-      for (const [a, b] of nb) {
-        if (a < 0 || b < 0 || a >= nx || b >= ny) continue;
-        const q = phi[b + a * ny];
-        if ((p > 0) !== (q > 0)) {
-          near = true;
-          // linear crossing along this axis
-          const t = p / (p - q);
-          best = Math.min(best, Math.abs(t) * d);
-        }
-      }
+      // linear crossing along each axis where a neighbour has the other sign
+      if (i > 0) { const q = phi[k - ny]; if (pp !== (q > 0)) { near = true; best = Math.min(best, Math.abs(p / (p - q)) * d); } }
+      if (i < nx - 1) { const q = phi[k + ny]; if (pp !== (q > 0)) { near = true; best = Math.min(best, Math.abs(p / (p - q)) * d); } }
+      if (j > 0) { const q = phi[k - 1]; if (pp !== (q > 0)) { near = true; best = Math.min(best, Math.abs(p / (p - q)) * d); } }
+      if (j < ny - 1) { const q = phi[k + 1]; if (pp !== (q > 0)) { near = true; best = Math.min(best, Math.abs(p / (p - q)) * d); } }
       if (near) {
         // first-order distance using the gradient magnitude (central where possible)
         const px = phi[j + Math.min(nx - 1, i + 1) * ny] - phi[j + Math.max(0, i - 1) * ny];
@@ -168,21 +162,20 @@
         fixed[k] = 1;
       }
     }
-    const upd = (i, j) => {
-      const k = j + i * ny;
-      if (fixed[k]) return;
+    // fast sweeping in the four diagonal orders, twice
+    const s2 = 2 * d * d;
+    const upd = k => {
+      const i = (k / ny) | 0, j = k - i * ny;
       const a = Math.min(i > 0 ? dist[k - ny] : INF, i < nx - 1 ? dist[k + ny] : INF);
       const b = Math.min(j > 0 ? dist[k - 1] : INF, j < ny - 1 ? dist[k + 1] : INF);
-      let v;
-      if (Math.abs(a - b) >= d) v = Math.min(a, b) + d;
-      else v = 0.5 * (a + b + Math.sqrt(2 * d * d - (a - b) * (a - b)));
+      const v = Math.abs(a - b) >= d ? Math.min(a, b) + d : 0.5 * (a + b + Math.sqrt(s2 - (a - b) * (a - b)));
       if (v < dist[k]) dist[k] = v;
     };
     for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) upd(i, j);
-      for (let i = nx - 1; i >= 0; i--) for (let j = 0; j < ny; j++) upd(i, j);
-      for (let i = nx - 1; i >= 0; i--) for (let j = ny - 1; j >= 0; j--) upd(i, j);
-      for (let i = 0; i < nx; i++) for (let j = ny - 1; j >= 0; j--) upd(i, j);
+      for (let i = 0; i < nx; i++) for (let j = 0, k = i * ny; j < ny; j++, k++) if (!fixed[k]) upd(k);
+      for (let i = nx - 1; i >= 0; i--) for (let j = 0, k = i * ny; j < ny; j++, k++) if (!fixed[k]) upd(k);
+      for (let i = nx - 1; i >= 0; i--) for (let j = ny - 1, k = j + i * ny; j >= 0; j--, k--) if (!fixed[k]) upd(k);
+      for (let i = 0; i < nx; i++) for (let j = ny - 1, k = j + i * ny; j >= 0; j--, k--) if (!fixed[k]) upd(k);
     }
     for (let k = 0; k < N; k++) {
       if (!mask[k] || dist[k] >= INF) continue;

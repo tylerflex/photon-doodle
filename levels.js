@@ -188,5 +188,55 @@
     },
   ];
 
-  g.COMPONENT_LEVELS = { D, NC: 2.85, NS: 1.44, PML: 12, LEVELS, FAB, makeBend };
+  // The level on a grid r times finer (cell D / r), a deep copy. Shapes are
+  // in um and stay; cell-index fields (nx, ny, design, ports, the PML) are
+  // mapped per axis. On an axis where the box is centered in the grid (a
+  // mirror or rotation symmetry needs this) the map is about the grid
+  // center and rounds symmetrically, so mirrored ports stay mirrored and the
+  // box stays centered; elsewhere indices scale from 0. Both box sides get the
+  // same width round(w r), so square boxes stay square. Positions move by at
+  // most half a fine cell.
+  const sround = v => Math.sign(v) * Math.round(Math.abs(v));
+  function scale(L, r) {
+    const o = typeof structuredClone === 'function' ? structuredClone(L) : JSON.parse(JSON.stringify(L));
+    o.D = D / r; o.r = r; o.pml = Math.round(12 * r);
+    if (r === 1) return o;
+    const [i0, i1, j0, j1] = L.design;
+    const axis = (n, s, e) => {
+      const w = Math.round((e - s) * r);
+      if (s + e !== n) {
+        const s1 = Math.round(s * r);
+        // edges (grid lines) and lines of cells
+        return { n: s1 + w + Math.round((n - e) * r), s: s1, e: s1 + w, edge: v => Math.round(v * r), cell: v => Math.floor((v + 0.5) * r) };
+      }
+      let n1 = Math.round(n * r);
+      if ((n1 - w) % 2) n1 += n * r > n1 ? 1 : -1;
+      const h = n1 / 2;
+      return {
+        n: n1, s: (n1 - w) / 2, e: (n1 + w) / 2,
+        edge: v => {
+          const q = (v - n / 2) * r;
+          if (n1 % 2 === 0) return h + sround(q);
+          return q >= 0 ? h + Math.round(q - 0.5) + 0.5 : h - Math.round(-q - 0.5) - 0.5;
+        },
+        // the cell whose center is nearest the scaled center, mirror-consistent
+        cell: v => {
+          const q = (v + 0.5 - n / 2) * r;
+          if (n1 % 2) return (n1 - 1) / 2 + sround(q);
+          return q >= 0 ? h + Math.round(q - 0.5) : h - 1 - Math.round(-q - 0.5);
+        },
+      };
+    };
+    const X = axis(L.nx, i0, i1), Y = axis(L.ny, j0, j1);
+    o.nx = X.n; o.ny = Y.n; o.design = [X.s, X.e, Y.s, Y.e];
+    o.ports = L.ports.map(p => {
+      const A = p.axis === 'x' ? X : Y, B = p.axis === 'x' ? Y : X, q = Object.assign({}, p);
+      q.idx = A.cell(p.idx); if (p.ref != null) q.ref = A.cell(p.ref);
+      q.lo = B.edge(p.lo); q.hi = B.edge(p.hi);
+      return q;
+    });
+    return o;
+  }
+
+  g.COMPONENT_LEVELS = { D, NC: 2.85, NS: 1.44, PML: 12, LEVELS, FAB, makeBend, scale };
 })(typeof self !== 'undefined' ? self : globalThis);
